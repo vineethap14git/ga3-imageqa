@@ -76,6 +76,9 @@ No explanation.
 
     r = requests.post(url, headers=headers, json=body)
 
+    print("Status:", r.status_code)
+    print("Response:", r.text)
+
     r.raise_for_status()
 
     response = r.json()
