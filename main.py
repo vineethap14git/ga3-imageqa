@@ -38,53 +38,49 @@ def answer_image(request: ImageRequest):
     if "," in image_data:
         image_data = image_data.split(",")[1]
 
-    url = "https://aipipe.org/geminiv1beta/models/gemini-1.5-flash:generateContent"
+    url = "https://aipipe.org/openrouter/v1/chat/completions"
 
-    headers = {
-        "Authorization": f"Bearer {TOKEN}",
-        "Content-Type": "application/json"
-    }
+headers = {
+    "Authorization": f"Bearer {TOKEN}",
+    "Content-Type": "application/json"
+}
 
-    body = {
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text":
-                        f"""
-Answer only.
+body = {
+    "model": "openai/gpt-4.1-nano",
+    "messages": [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"""Answer only.
 
 Question:
 {request.question}
 
-If numeric,
-return only the number.
+If the answer is numeric, return only the number.
 No units.
 No explanation.
 """
-                    },
-                    {
-                        "inline_data": {
-                            "mime_type": "image/png",
-                            "data": image_data
-                        }
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/png;base64,{image_data}"
                     }
-                ]
-            }
-        ]
-    }
+                }
+            ]
+        }
+    ]
+}
 
-    r = requests.post(url, headers=headers, json=body)
+r = requests.post(url, headers=headers, json=body)
 
-    print("Status:", r.status_code)
-    print("Response:", r.text)
+print(r.status_code)
+print(r.text)
 
-    r.raise_for_status()
+r.raise_for_status()
 
-    response = r.json()
+answer = r.json()["choices"][0]["message"]["content"].strip()
 
-    answer = response["candidates"][0]["content"]["parts"][0]["text"].strip()
-
-    return {
-        "answer": answer
-    }
+return {"answer": answer}
