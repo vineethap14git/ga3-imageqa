@@ -1,86 +1,101 @@
 import os
+import json
 import base64
 import io
-import requests
-
-from fastapi import FastAPI
+import asyncio
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from PIL import Image
+from google import genai
+from google.genai import types
 
+# Initialize app
 app = FastAPI()
 
-# Enable CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"], 
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["*"], 
+    allow_headers=["*"], 
 )
 
-TOKEN = os.getenv("AIPIPE_TOKEN")
+API_KEY = os.getenv("GEMINI_API_KEY")
+if not API_KEY:
+    raise ValueError("GEMINI_API_KEY environment variable is not set.")
 
-if not TOKEN:
-    raise Exception("AIPIPE_TOKEN not found")
+client = genai.Client(api_key=API_KEY)
+
+# Create an async lock to process requests sequentially
+api_lock = asyncio.Lock()
+
+CONFIG_FILE = "q-multimodal-image-qa-server_sample.json"
+DYNAMIC_RULES = "Return only the raw string or number answer without units."
+
+try:
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "r") as f:
+            config_data = json.load(f)
+            raw_notes = config_data.get("endpoint_spec", {}).get("notes", [])
+            
+            exclude_keywords = ["cors", "worker", "model", "pipeline", "gpt", "claude"]
+            clean_notes = [
+                note for note in raw_notes 
+                if not any(kw in note.lower() for kw in exclude_keywords)
+            ]
+            
+            if clean_notes:
+                DYNAMIC_RULES = " ".join(clean_notes)
+except Exception as e:
+    print(f"Warning: Could not load JSON config. ({e})")
 
 class ImageRequest(BaseModel):
     image_base64: str
     question: str
 
+class ImageResponse(BaseModel):
+    answer: str
 
-@app.post("/answer-image")
-def answer_image(request: ImageRequest):
+@app.post("/answer-image", response_model=ImageResponse)
+async def answer_image(request: ImageRequest):
+    try:
+        b64_string = request.image_base64
+        if "," in b64_string:
+            b64_string = b64_string.split(",")[1]
 
-    # Remove data:image/png;base64, if present
-    image_data = request.image_base64
+        image_data = base64.b64decode(b64_string)
+        image = Image.open(io.BytesIO(image_data))
 
-    if "," in image_data:
-        image_data = image_data.split(",")[1]
+        system_instructions = (
+            "You are a robotic data extraction pipeline. "
+            "Answer the question based strictly on the provided image. "
+            f"DYNAMIC RULES: {DYNAMIC_RULES} "
+            "CRITICAL: Output NOTHING else. No conversational text. "
+            "Strip all commas and currency symbols from numeric answers."
+        )
 
-    url = "https://aipipe.org/openrouter/v1/chat/completions"
+        # Queue the requests one at a time
+        async with api_lock:
+            print(f"Processing question: {request.question}...")
+            
+            # Sleep for 3 seconds to avoid triggering Google's rate limiter
+            await asyncio.sleep(3)
+            
+            response = client.models.generate_content(
+                model='gemini-2.5-flash',
+                contents=[image, request.question],
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instructions,
+                    temperature=0.0
+                )
+            )
+            
+        final_answer = response.text.strip()
+        print(f"Answer generated: {final_answer}\n")
+        
+        return {"answer": final_answer}
 
-headers = {
-    "Authorization": f"Bearer {TOKEN}",
-    "Content-Type": "application/json"
-}
-
-body = {
-    "model": "openai/gpt-4.1-nano",
-    "messages": [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": f"""Answer only.
-
-Question:
-{request.question}
-
-If the answer is numeric, return only the number.
-No units.
-No explanation.
-"""
-                },
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:image/png;base64,{image_data}"
-                    }
-                }
-            ]
-        }
-    ]
-}
-
-r = requests.post(url, headers=headers, json=body)
-
-print(r.status_code)
-print(r.text)
-
-r.raise_for_status()
-
-answer = r.json()["choices"][0]["message"]["content"].strip()
-
-return {"answer": answer}
+    except Exception as e:
+        print(f"Server Error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal Server Error")
